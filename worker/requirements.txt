@@ -1,0 +1,9 @@
+fastapi
+python-multipart
+uvicorn[standard]
+pypdf
+qdrant-client
+nomic
+requests
+llama-cpp-python
+inngest
