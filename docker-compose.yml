@@ -19,10 +19,12 @@ services:
       - "8000:8000"
     volumes:
       - ./data/pdfs:/app/pdfs
+      - ./worker:/app
     environment:
       - QDRANT_URL=http://qdrant:6333
       - OLLAMA_URL=http://host.docker.internal:11434
-      - OLLAMA_MODEL=llama3.2
+      - OLLAMA_MODEL=gpt-oss:120b-cloud
+      - FIRECRAWL_API_KEY=fc-6f12c1e9f5ab4df188f13530f677ee7b
     depends_on:
       - qdrant
 volumes:

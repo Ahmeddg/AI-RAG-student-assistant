@@ -7,3 +7,10 @@ nomic
 requests
 llama-cpp-python
 inngest
+langchain
+langchain-community
+firecrawl-py
+scikit-learn
+pandas
+numpy
+joblib

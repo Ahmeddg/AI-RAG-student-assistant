@@ -9,16 +9,17 @@ from embedder import embed_text  # Your function that turns text into vectors
 # ------------------------------
 def init_qdrant_collection(vector_size=QDRANT_VECTOR_SIZE, distance="Cosine"):
     qc = QdrantClient(url=QDRANT_URL)
-    # Recreate collection if it exists
+    # Only create collection if it doesn't exist
     try:
-        qc.delete_collection(QDRANT_COLLECTION)
+        existing = qc.get_collection(QDRANT_COLLECTION)
+        print(f"Qdrant collection '{QDRANT_COLLECTION}' already exists with {existing.points_count} points.")
     except:
-        pass
-    qc.create_collection(
-        collection_name=QDRANT_COLLECTION,
-        vectors_config=VectorParams(size=vector_size, distance=distance)
-    )
-    print(f"Qdrant collection '{QDRANT_COLLECTION}' ready.")
+        # Collection doesn't exist, create it
+        qc.create_collection(
+            collection_name=QDRANT_COLLECTION,
+            vectors_config=VectorParams(size=vector_size, distance=distance)
+        )
+        print(f"Qdrant collection '{QDRANT_COLLECTION}' created.")
     return qc
 
 # ------------------------------
@@ -37,10 +38,35 @@ def search_qdrant(query_vector, top_k=5):
     )
     return results.points
 
+def search_qdrant_filtered(query_vector, filename, top_k=5):
+    """Search Qdrant with filename filter to only get chunks from specific PDF"""
+    qc = QdrantClient(url=QDRANT_URL)
+    from qdrant_client.models import Filter, FieldCondition, MatchValue  # type: ignore
+    
+    # Create filter for specific filename
+    filter_condition = Filter(
+        must=[
+            FieldCondition(
+                key="filename",
+                match=MatchValue(value=filename)
+            )
+        ]
+    )
+    
+    # Use query_points with filter
+    results = qc.query_points(
+        collection_name=QDRANT_COLLECTION,
+        query=query_vector,
+        query_filter=filter_condition,
+        limit=top_k,
+        with_payload=True
+    )
+    return results.points
+
 # ------------------------------
 # Call Ollama for generation
 # ------------------------------
-def call_ollama(prompt, temperature=0.0):
+def call_ollama(prompt, temperature=0.0, timeout=120):
     url = f"{OLLAMA_URL}/api/generate"
     body = {
         "model": OLLAMA_MODEL,
@@ -48,12 +74,21 @@ def call_ollama(prompt, temperature=0.0):
         "temperature": temperature,
         "stream": False
     }
-    res = requests.post(url, json=body)
-    res.raise_for_status()
-    data = res.json()
-    if isinstance(data, dict) and "response" in data:
-        return data["response"]
-    return str(data)
+    try:
+        print(f"🤖 Calling Ollama (timeout: {timeout}s)...")
+        res = requests.post(url, json=body, timeout=timeout)
+        res.raise_for_status()
+        data = res.json()
+        if isinstance(data, dict) and "response" in data:
+            print(f"✅ Got response from Ollama ({len(data['response'])} chars)")
+            return data["response"]
+        return str(data)
+    except requests.exceptions.Timeout:
+        print(f"❌ Ollama timeout after {timeout}s")
+        return "I apologize, but the request timed out. Please try again with a shorter question or wait a moment for the system to recover."
+    except Exception as e:
+        print(f"❌ Ollama error: {e}")
+        return f"Error: {str(e)}"
 
 # ------------------------------
 # RAG query function
@@ -65,12 +100,24 @@ def rag_query(question, top_k=5):
     # Search Qdrant
     hits = search_qdrant(q_vec, top_k=top_k)
 
-    # Extract text from payloads
+    # Extract text and metadata from payloads
     context_pieces = []
-    for h in hits:
+    sources = []
+    
+    for idx, h in enumerate(hits):
         payload = h.payload if hasattr(h, "payload") else h["payload"]
         text = payload.get("text") if isinstance(payload, dict) else payload
         context_pieces.append(text)
+        
+        # Extract source information
+        source_info = {
+            "chunk_id": idx + 1,
+            "score": float(h.score) if hasattr(h, "score") else 0.0,
+            "text_preview": text[:150] + "..." if len(text) > 150 else text,
+            "source_file": payload.get("filename", "Unknown") if isinstance(payload, dict) else "Unknown",
+            "chunk_index": payload.get("chunk_index", -1) if isinstance(payload, dict) else -1
+        }
+        sources.append(source_info)
 
     # Build prompt with retrieved context
     context = "\n\n---\n\n".join(context_pieces)
@@ -84,7 +131,15 @@ Question:
 
 Answer (use only the context and say 'I don't know' when the context doesn't contain the answer):
 """
-    return call_ollama(prompt)
+    
+    answer = call_ollama(prompt)
+    
+    # Return answer with sources
+    return {
+        "answer": answer,
+        "sources": sources,
+        "context_used": len(context_pieces)
+    }
 
 
 # ------------------------------
@@ -112,6 +167,7 @@ Each question must have:
 - A clear question
 - Exactly 4 options labeled A, B, C, D
 - The correct answer letter (A, B, C, or D)
+- A detailed explanation of why the answer is correct (for learning/review)
 
 Format:
 [
@@ -123,7 +179,8 @@ Format:
             "C": "Third option",
             "D": "Fourth option"
         }},
-        "correct_answer": "A"
+        "correct_answer": "A",
+        "explanation": "Detailed explanation of why A is correct, including context and helping the user learn the concept."
     }}
 ]
 
@@ -217,13 +274,16 @@ def generate_quiz_from_pdf_rag(filename: str, num_questions: int = 5, difficulty
         "significant examples and applications"
     ]
     
-    # Retrieve diverse chunks from the document
+    # Retrieve diverse chunks from the document - FILTERED BY FILENAME
     all_chunks = []
     seen_texts = set()
     
+    print(f"📚 Generating quiz from: {filename}")
+    
     for query in query_templates[:3]:  # Use first 3 query types to get diverse content
         q_vec = embed_text([query])[0]
-        hits = search_qdrant(q_vec, top_k=3)
+        # Filter by filename to only get chunks from this specific PDF
+        hits = search_qdrant_filtered(q_vec, filename, top_k=3)
         
         for h in hits:
             payload = h.payload if hasattr(h, "payload") else h["payload"]
@@ -237,7 +297,7 @@ def generate_quiz_from_pdf_rag(filename: str, num_questions: int = 5, difficulty
     # If we didn't get enough chunks, do a broader search
     if len(all_chunks) < 5:
         q_vec = embed_text(["document content overview"])[0]
-        hits = search_qdrant(q_vec, top_k=10)
+        hits = search_qdrant_filtered(q_vec, filename, top_k=10)
         
         for h in hits:
             payload = h.payload if hasattr(h, "payload") else h["payload"]
@@ -249,7 +309,7 @@ def generate_quiz_from_pdf_rag(filename: str, num_questions: int = 5, difficulty
                 if len(all_chunks) >= 8:
                     break
     
-    print(f"Retrieved {len(all_chunks)} unique chunks for quiz generation")
+    print(f"Retrieved {len(all_chunks)} unique chunks from {filename} for quiz generation")
     
     # Combine chunks with manageable size
     combined_context = "\n\n---\n\n".join(all_chunks[:8])  # Limit to 8 chunks
